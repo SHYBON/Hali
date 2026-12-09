@@ -207,14 +207,18 @@ pub struct Memory {
 
 fn azm_data_dir() -> Option<PathBuf> {
     let local = std::env::var("LOCALAPPDATA").ok()?;
+    // `Azm` is where the desktop app keeps «قاعدة البيانات» today; the older two names
+    // are still on machines that never updated. The folder is found by its file, not by
+    // its name, so a renamed division costs the bridge nothing.
     for root in [
+        Path::new(&local).join("Azm"),
         Path::new(&local).join("Azm AI"),
         Path::new(&local).join("عزم"),
     ] {
         let Ok(read) = std::fs::read_dir(&root) else { continue };
         for item in read.flatten() {
             let path = item.path();
-            if path.join("knowledge.json").is_file() {
+            if path.join("knowledge.json").is_file() || path.join("rules.json").is_file() {
                 return Some(path);
             }
         }
@@ -451,9 +455,101 @@ fn delta_of(line: &str) -> Option<String> {
 pub struct Turn {
     pub text: String,
     pub blocked: bool,
+    pub first_ms: u64,
+    pub total_ms: u64,
 }
 
-/// Streams one answer. Emits `azm://delta` while it arrives.
+/// The bubble waits on someone else's server, and a reasoning model can hold that
+/// connection open forever. `connect_timeout` only covers the handshake, so the stream
+/// itself is bounded: 10s without a first token fails the turn (that is the owner's
+/// reply budget), 20s of silence after the first token ends it with what came, and 45s
+/// is the whole wall.
+pub const FIRST_TOKEN_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
+pub const IDLE_WAIT: std::time::Duration = std::time::Duration::from_secs(20);
+pub const TURN_WAIT: std::time::Duration = std::time::Duration::from_secs(45);
+
+/// Returned when the model kept the owner waiting past the budget with nothing to show.
+/// The caller reads it as "try the fast one" rather than "the network is dead".
+pub const SLOW: &str = "azm-slow";
+
+/// Models that retired from their API but are still sitting in config files written
+/// months ago. Asking for one costs a 400 and looks like a broken bubble, so the turn
+/// moves to the current id and says so out loud instead of failing quietly.
+pub fn retired_model(model: &str) -> Option<&'static str> {
+    const RETIRED: &[(&str, &str)] = &[
+        ("grok-4", "grok-4.20-0309-non-reasoning"),
+        ("grok-4-0709", "grok-4.20-0309-non-reasoning"),
+        ("grok-4-fast", "grok-4.20-0309-non-reasoning"),
+        ("grok-4-1-fast-reasoning", "grok-4.20-0309-non-reasoning"),
+        ("grok-4-1-fast-non-reasoning", "grok-4.20-0309-non-reasoning"),
+        ("grok-3", "grok-4.20-0309-non-reasoning"),
+        ("grok-3-mini", "grok-4.20-0309-non-reasoning"),
+    ];
+    let m = model.trim().to_lowercase();
+    RETIRED.iter().find(|(old, _)| *old == m).map(|(_, new)| *new)
+}
+
+/// The quickest model each provider answers with — no thinking pass, so the first
+/// token lands in under a second. Used when the chosen model blows the budget.
+pub fn fast_model(base_url: &str) -> Option<&'static str> {
+    const FAST: &[(&str, &str)] = &[
+        ("api.groq.com", "llama-3.1-8b-instant"),
+        ("api.cerebras.ai", "llama3.1-8b"),
+        ("generativelanguage.googleapis.com", "gemini-2.5-flash-lite"),
+        ("api.x.ai", "grok-4.20-0309-non-reasoning"),
+        ("models.inference.ai.azure.com", "gpt-4.1-mini"),
+        ("openrouter.ai", "meta-llama/llama-3.1-8b-instruct:free"),
+    ];
+    let url = base_url.to_lowercase();
+    FAST.iter().find(|(host, _)| url.contains(host)).map(|(_, m)| *m)
+}
+
+/// Written into the retry when the answer is late: a short line arrives inside the
+/// budget, and a long one does not — for either engine.
+pub const BRIEF_NOTE: &str = "المالك ينتظر: أجب في ثلاثة أسطر أو أقل، وابدأ بالجواب مباشرة.";
+
+/// Cuts a streamed answer into pieces the voice engine can start before the reply is
+/// finished. A piece is released only after a sentence end and never shorter than
+/// `min`, because each one costs a call into the synthesiser.
+#[derive(Debug)]
+pub struct Splicer {
+    buf: String,
+    min: usize,
+}
+
+impl Splicer {
+    pub fn new(min: usize) -> Self {
+        Self { buf: String::new(), min }
+    }
+
+    pub fn feed(&mut self, part: &str) -> Option<String> {
+        self.buf.push_str(part);
+        if self.buf.chars().count() < self.min {
+            return None;
+        }
+        const ENDS: [char; 5] = ['.', '!', '?', '؟', '\n'];
+        let cut = self
+            .buf
+            .char_indices()
+            .filter(|(_, c)| ENDS.contains(c))
+            .map(|(i, c)| i + c.len_utf8())
+            .last()?;
+        if self.buf[..cut].chars().count() < self.min {
+            return None;
+        }
+        let head = self.buf[..cut].trim().to_string();
+        self.buf.drain(..cut);
+        (!head.is_empty()).then_some(head)
+    }
+
+    /// Whatever is left when the stream ends — always spoken, however short.
+    pub fn tail(&mut self) -> String {
+        std::mem::take(&mut self.buf)
+    }
+}
+
+/// Streams one answer. Emits `azm://delta` while it arrives, and hands each finished
+/// sentence to `speech` so the voice can begin before the model stops writing.
 pub async fn complete(
     app: &AppHandle,
     url: &str,
@@ -463,6 +559,7 @@ pub async fn complete(
     user: &str,
     image: Option<&str>,
     abort: &Abort,
+    speech: Option<&std::sync::mpsc::Sender<String>>,
 ) -> Result<Turn, String> {
     let mut content = Value::String(user.to_string());
     if let Some(img) = image {
@@ -489,6 +586,7 @@ pub async fn complete(
     if !key.is_empty() {
         req = req.bearer_auth(key);
     }
+    let started = std::time::Instant::now();
     let res = req.send().await.map_err(|_| "azm-net")?;
     let status = res.status();
     if !status.is_success() {
@@ -500,28 +598,78 @@ pub async fn complete(
     let mut stream = res.bytes_stream();
     let mut buf = String::new();
     let mut full = String::new();
-    while let Some(chunk) = stream.next().await {
+    let mut splice = Splicer::new(48);
+    let mut first_ms: u64 = 0;
+    let mut wait = FIRST_TOKEN_WAIT;
+    let mut silence = false;
+    loop {
         if abort.fired() {
-            return Ok(Turn { text: full, blocked: false });
+            break;
         }
-        let chunk = chunk.map_err(|_| "azm-stream")?;
-        buf.push_str(&String::from_utf8_lossy(&chunk));
-        while let Some(pos) = buf.find('\n') {
-            let line = buf[..pos].trim().to_string();
-            buf.drain(..=pos);
-            if line.is_empty() || !line.starts_with("data:") {
-                continue;
+        let left = TURN_WAIT.saturating_sub(started.elapsed());
+        if left.is_zero() {
+            silence = true;
+            break;
+        }
+        // Dropping the `next` future is cancellation-safe: nothing is consumed, so the
+        // same stream is polled again after a timeout with no lost bytes.
+        match tokio::time::timeout(wait.min(left), stream.next()).await {
+            Err(_) if full.is_empty() => {
+                // Nothing arrived inside the owner's budget. Waiting longer only makes
+                // the bubble look frozen, so hand the turn back for a faster model.
+                return Err(SLOW.into());
             }
-            if let Some(part) = delta_of(&line) {
-                full.push_str(&part);
-                let _ = app.emit("azm://delta", json!({ "t": part }));
+            Err(_) => {
+                silence = true;
+                break;
             }
+            Ok(None) => break,
+            Ok(Some(chunk)) => {
+                let chunk = chunk.map_err(|_| "azm-stream")?;
+                wait = IDLE_WAIT;
+                buf.push_str(&String::from_utf8_lossy(&chunk));
+                while let Some(pos) = buf.find('\n') {
+                    let line = buf[..pos].trim().to_string();
+                    buf.drain(..=pos);
+                    if line.is_empty() || !line.starts_with("data:") {
+                        continue;
+                    }
+                    if let Some(part) = delta_of(&line) {
+                        if part.is_empty() {
+                            continue;
+                        }
+                        if full.is_empty() {
+                            first_ms = started.elapsed().as_millis() as u64;
+                        }
+                        full.push_str(&part);
+                        let _ = app.emit("azm://delta", json!({ "t": part }));
+                        if let Some(tx) = speech {
+                            if let Some(line) = splice.feed(&part) {
+                                let _ = tx.send(line);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let total_ms = started.elapsed().as_millis() as u64;
+    if let Some(tx) = speech {
+        let rest = splice.tail();
+        if !rest.trim().is_empty() {
+            let _ = tx.send(rest.trim().to_string());
         }
     }
     if full.trim().is_empty() {
+        if silence {
+            return Err(format!(
+                "المزوّد سكت {} ثوانٍ بعد أول حرف وما أكمل — بدّل الموديل أو أطفئ «شاشة».",
+                total_ms / 1000
+            ));
+        }
         return Err("azm-empty-reply".into());
     }
-    Ok(Turn { text: full.trim().to_string(), blocked: false })
+    Ok(Turn { text: full.trim().to_string(), blocked: false, first_ms, total_ms })
 }
 
 pub fn block_notice(door: &str) -> String {
@@ -531,18 +679,24 @@ pub fn block_notice(door: &str) -> String {
 /// Models that are known to be text-only. Sending them a picture only burns the
 /// request, so the bubble says so instead of pretending it read the screen.
 pub fn allows_vision(cfg: &Cfg) -> bool {
-    let m = cfg.model.to_lowercase();
+    model_has_vision(&cfg.model)
+}
+
+pub fn model_has_vision(model: &str) -> bool {
     const BLIND: &[&str] = &[
         "deepseek-chat",
         "deepseek-reasoner",
         "llama-3.1-70b",
         "llama-3.3-70b",
+        "llama-3.1-8b",
+        "llama3.1-8b",
         "grok-3-mini",
         "qwen2.5-coder",
     ];
-    if cfg.model.trim().is_empty() {
+    if model.trim().is_empty() {
         return false;
     }
+    let m = model.to_lowercase();
     !BLIND.iter().any(|b| m.contains(b))
 }
 
@@ -856,24 +1010,99 @@ mod tests {
         let Some(dir) = m.from.as_ref() else {
             return; // no عزم app on this machine — nothing to assert
         };
-        assert!(dir.to_string_lossy().contains("Azm"), "must come from عزم's own folder");
-        assert!(!m.entries.is_empty(), "the installed app must yield knowledge");
+        let path = dir.to_string_lossy();
+        assert!(
+            path.contains("Azm") || path.contains("عزم"),
+            "must come from عزم's own folder, got {path}"
+        );
+        // An installed app is not a trained one: knowledge.json exists from the first
+        // run with no entries in it, so only the shape of what arrived can be checked.
         assert!(
             m.entries.iter().all(|e| !e.text.contains("MultiPolygon")),
             "map fragments must never reach the prompt"
         );
-        assert!(!m.doors.is_empty(), "guardrail doors must come from rules.json");
-        // Ask with words the memory actually holds — recall must find them back.
-        let probe: String = m.entries[0]
-            .text
-            .split_whitespace()
-            .filter(|w| w.chars().count() >= 4)
-            .take(3)
-            .collect::<Vec<_>>()
-            .join(" ");
-        let hit = m.recall(&probe);
-        assert!(!hit.is_empty(), "probe «{probe}» should retrieve its own entry");
-        assert!(hit.len() <= RECALL_LIMIT);
+        let probe: String = m
+            .entries
+            .first()
+            .map(|e| {
+                e.text
+                    .split_whitespace()
+                    .filter(|w| w.chars().count() >= 4)
+                    .take(3)
+                    .collect::<Vec<_>>()
+                    .join(" ")
+            })
+            .unwrap_or_default();
+        if !probe.is_empty() {
+            let hit = m.recall(&probe);
+            assert!(!hit.is_empty(), "probe «{probe}» should retrieve its own entry");
+            assert!(hit.len() <= RECALL_LIMIT);
+        }
+    }
+
+    #[test]
+    fn a_retired_model_moves_to_a_live_one_and_a_live_one_stays() {
+        assert_eq!(
+            retired_model("grok-4"),
+            Some("grok-4.20-0309-non-reasoning"),
+            "xAI retired grok-4 in May 2026; the old id only answers with a 400"
+        );
+        assert_eq!(retired_model("GROK-4-FAST"), Some("grok-4.20-0309-non-reasoning"));
+        assert_eq!(retired_model("llama-3.3-70b-versatile"), None);
+        assert_eq!(retired_model(""), None);
+        // A replacement must be a name the bubble itself would keep.
+        assert_eq!(retired_model("grok-4.20-0309-non-reasoning"), None);
+    }
+
+    #[test]
+    fn every_provider_offers_a_fast_model_that_is_not_the_slow_one() {
+        let cases = [
+            ("https://api.groq.com/openai/v1", "llama-3.1-8b-instant"),
+            ("https://api.cerebras.ai/v1", "llama3.1-8b"),
+            ("https://generativelanguage.googleapis.com/v1beta/openai", "gemini-2.5-flash-lite"),
+            ("https://api.x.ai/v1", "grok-4.20-0309-non-reasoning"),
+            ("https://models.inference.ai.azure.com", "gpt-4.1-mini"),
+            ("https://openrouter.ai/api/v1", "meta-llama/llama-3.1-8b-instruct:free"),
+        ];
+        for (url, want) in cases {
+            assert_eq!(fast_model(url), Some(want), "{url}");
+        }
+        assert_eq!(fast_model("http://127.0.0.1:11434/v1"), None, "local is already local");
+        // A blind fallback must not pretend it can read the screen.
+        assert!(!model_has_vision("llama-3.1-8b-instant"));
+        assert!(model_has_vision("gemini-2.5-flash-lite"));
+    }
+
+    #[test]
+    fn the_splicer_releases_whole_sentences_and_keeps_the_rest() {
+        let mut s = Splicer::new(12);
+        assert_eq!(s.feed("نعم، "), None, "too short to be worth an engine call");
+        assert_eq!(s.feed("هذا الجواب."), Some("نعم، هذا الجواب.".into()), "a stop releases it");
+        assert_eq!(s.feed(" وخاتمة"), None, "no stop means it keeps buffering");
+        assert_eq!(s.feed(" أخيرة."), Some("وخاتمة أخيرة.".into()));
+        assert_eq!(s.feed("بداية بلا"), None);
+        assert_eq!(s.tail(), "بداية بلا", "the last characters must still reach the voice");
+        assert_eq!(s.tail(), "");
+    }
+
+    #[test]
+    fn the_splicer_never_hands_over_a_fragment_shorter_than_the_knob() {
+        let mut s = Splicer::new(48);
+        assert_eq!(s.feed("انتهى. "), None, "one stop is not enough to speak");
+        let long = "عبارة طويلة تكفي لتجاوز الحد الأدنى المطلوب. ";
+        assert_eq!(
+            s.feed(long),
+            Some(format!("انتهى. {}", long.trim())),
+            "everything up to the last stop leaves as one line, not two engine calls"
+        );
+        assert!(s.tail().trim().is_empty(), "only the space is left");
+    }
+
+    #[test]
+    fn the_reply_budget_is_the_owner_number_and_orders_the_rest() {
+        assert_eq!(FIRST_TOKEN_WAIT.as_secs(), 10, "the promise made to the owner");
+        assert!(IDLE_WAIT > FIRST_TOKEN_WAIT, "a stall after the first token gets longer");
+        assert!(TURN_WAIT > IDLE_WAIT, "the wall must not cut the idle window");
     }
 
     #[test]

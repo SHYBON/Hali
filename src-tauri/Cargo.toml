@@ -1,6 +1,6 @@
 [package]
 name = "hali"
-version = "0.6.0"
+version = "0.6.1"
 description = "Hali — ambient desktop assistant, powered by the عزم engine"
 authors = ["Saleh Al-Atwi"]
 edition = "2021"

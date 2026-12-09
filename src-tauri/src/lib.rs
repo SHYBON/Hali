@@ -569,6 +569,62 @@ fn voice_probe(app: AppHandle, state: State<'_, Arc<Shared>>) -> Value {
     probe_clone(&app, state.inner())
 }
 
+/// Speaks an answer while it is still being written. Each finished sentence goes into
+/// the channel, one thread speaks them in order under a single request id, and a newer
+/// question cuts the whole turn off mid-word exactly as a single line would.
+fn speak_flow(
+    app: &AppHandle,
+    shared: &Arc<Shared>,
+) -> Result<std::sync::mpsc::Sender<String>, String> {
+    let cfg = shared.cfg();
+    let persona = cfg.persona.clone();
+    let clone_url = brain::voice_url(&cfg);
+    let id = shared.speak_id.fetch_add(1, Ordering::AcqRel) + 1;
+    shared.speak_cancel.store(false, Ordering::Release);
+    let current = shared.speak_id.clone();
+    let cancel = shared.speak_cancel.clone();
+    let handle = app.clone();
+    let (tx, rx) = std::sync::mpsc::channel::<String>();
+    std::thread::Builder::new()
+        .name("azm-speak-flow".into())
+        .spawn(move || {
+            let mut via = "none";
+            let mut fallback: Option<String> = None;
+            for chunk in rx.iter() {
+                let out = match voice::speak(&chunk, &persona, &clone_url, id, &current, &cancel) {
+                    Ok(spoken) => spoken,
+                    Err(err) => {
+                        // The phone has no engine here: say it once, not per sentence,
+                        // and let the page finish the job with its own voice.
+                        let _ = handle.emit("azm://speaking", json!({ "on": false }));
+                        let _ = handle.emit("azm://error", json!({ "m": format!("النطق: {err}") }));
+                        return;
+                    }
+                };
+                if out.via == "none" {
+                    break; // superseded — the owner moved on
+                }
+                via = out.via;
+                if fallback.is_none() {
+                    fallback = out.fallback;
+                }
+            }
+            let _ = handle.emit(
+                "azm://speaking",
+                json!({ "on": false, "via": via, "fallback": fallback.clone() }),
+            );
+            if let Some(reason) = fallback {
+                let _ = handle.emit(
+                    "azm://notice",
+                    json!({ "m": format!("صوتك المستنسخ ما رّد ({reason}) — نطقتُ بنايف.") }),
+                );
+            }
+        })
+        .map_err(|_| "azm-thread")?;
+    let _ = app.emit("azm://speaking", json!({ "on": true }));
+    Ok(tx)
+}
+
 #[tauri::command]
 fn speak_text(
     app: AppHandle,
@@ -648,13 +704,24 @@ async fn ask(
     let url = brain::endpoint(&cfg.base_url)?;
     let system = brain::system_prompt(&state.mem, &state.notes(), &cfg, &question);
 
+    // A model retired from its API answers nothing but a 400, and the owner reads that
+    // as a dead bubble; move to the live id and say it out loud.
+    let mut model = cfg.model.clone();
+    if let Some(live) = brain::retired_model(&model) {
+        let _ = app.emit(
+            "azm://notice",
+            json!({ "m": format!("موديل «{model}» تقاعد من المزوّد — جاوبتك بـ«{live}». ثبّته من الإعدادات.") }),
+        );
+        model = live.to_string();
+    }
+
     let wants_picture = with_screen || image.is_some();
     let attached = image.filter(|i| i.starts_with("data:image/") && (i.len() as u64) <= 7_000_000);
-    let blind = wants_picture && !brain::allows_vision(&cfg);
+    let blind = wants_picture && !brain::model_has_vision(&model);
     if blind {
         let _ = app.emit(
             "azm://notice",
-            json!({ "m": format!("الموديل «{}» ما يشوف الصور — بدّله من الإعدادات أو اسأل بلا صورة.", cfg.model) }),
+            json!({ "m": format!("الموديل «{model}» ما يشوف الصور — بدّله من الإعدادات أو اسأل بلا صورة.") }),
         );
     }
     let image = if attached.is_some() && !blind {
@@ -686,35 +753,95 @@ async fn ask(
         json!({ "s": if image.is_some() { "reading" } else { "thinking" } }),
     );
 
-    let out = brain::complete(
+    // In-game the bubble answers out loud, so the voice starts at the first finished
+    // sentence instead of waiting for the whole reply. Only Windows has an engine here;
+    // on the phone the WebView owns its voice, so the page is told to speak instead.
+    let out_loud = cfg.auto_speak || cfg.gaming;
+    let wants_voice = out_loud && cfg!(desktop);
+    let mut speech = if wants_voice { speak_flow(&app, &state).ok() } else { None };
+    let mut retried = false;
+
+    let began = std::time::Instant::now();
+    let mut out = brain::complete(
         &app,
         &url,
         &key,
-        &cfg.model,
+        &model,
         &system,
         &question,
         image.as_deref(),
         &abort,
+        speech.as_ref(),
     )
     .await;
+    // A retried turn owes the owner the seconds it lost on the model that stayed quiet,
+    // not the flattering clock of the one that answered.
+    let lost_ms = began.elapsed().as_millis() as u64;
+
+    if matches!(out.as_ref(), Err(e) if e == brain::SLOW) && !abort.fired() {
+        // Past the owner's budget with nothing on screen: one more try on the quickest
+        // model that provider answers with, told to keep it short. The same voice slot
+        // is still open, so the retry streams into it rather than starting a second one.
+        let quicker = brain::fast_model(&cfg.base_url)
+            .filter(|fast| *fast != model)
+            .filter(|fast| image.is_none() || brain::model_has_vision(fast));
+        if let Some(fast) = quicker {
+            let _ = app.emit(
+                "azm://notice",
+                json!({ "m": format!("«{model}» ما أرسل أول حرف خلال {} ثوانٍ — جرّبت «{fast}».", brain::FIRST_TOKEN_WAIT.as_secs()) }),
+            );
+            let brief = format!("{system}\n\n{}", brain::BRIEF_NOTE);
+            out = brain::complete(
+                &app,
+                &url,
+                &key,
+                fast,
+                &brief,
+                &question,
+                image.as_deref(),
+                &abort,
+                speech.as_ref(),
+            )
+            .await;
+            model = fast.to_string();
+            retried = true;
+        }
+    }
 
     if let Ok(mut slot) = state.turn.lock() {
         *slot = None;
     }
 
+    let paid = if retried { lost_ms } else { 0 };
     match out {
         Ok(turn) => {
             let answer = turn.text;
-            // In-game the bubble answers out loud and gets out of the way.
-            let spoken = (cfg.auto_speak || cfg.gaming) && !answer.is_empty();
+            let voiced = out_loud && !answer.is_empty();
+            // Closing the sender is what tells the voice thread the answer is over.
+            let streamed = speech.take().is_some();
+            let first_ms = if turn.first_ms == 0 { 0 } else { turn.first_ms + paid };
+            let total_ms = turn.total_ms + paid;
             let _ = app.emit(
                 "azm://answer",
-                json!({ "t": answer, "blocked": turn.blocked, "speak": spoken, "gaming": cfg.gaming }),
+                json!({
+                    "t": answer,
+                    "blocked": turn.blocked,
+                    "speak": voiced,
+                    "gaming": cfg.gaming,
+                    "model": model,
+                    "firstMs": first_ms,
+                    "totalMs": total_ms,
+                    "retried": retried,
+                }),
             );
-            if spoken {
-                let _ = speak_now(&app, &state, &answer, None);
-            } else {
-                let _ = app.emit("azm://status", json!({ "s": "idle" }));
+            if !streamed {
+                // An engine that never opened its slot still owes the owner a voice,
+                // and the phone owes none: the page speaks it with Android's own.
+                if wants_voice && voiced {
+                    let _ = speak_now(&app, &state, &answer, None);
+                } else {
+                    let _ = app.emit("azm://status", json!({ "s": "idle" }));
+                }
             }
             if cfg.gaming {
                 let handle = app.clone();
@@ -723,11 +850,40 @@ async fn ask(
                     hide(&handle);
                 });
             }
-            Ok(json!({ "screen": with_screen, "gaming": cfg.gaming }))
+            Ok(json!({
+                "screen": with_screen,
+                "gaming": cfg.gaming,
+                "model": model,
+                "firstMs": first_ms,
+                "totalMs": total_ms,
+                "retried": retried,
+            }))
         }
         Err(err) => {
-            let _ = app.emit("azm://error", json!({ "m": err }));
-            Err(err)
+            drop(speech.take());
+            if abort.fired() {
+                // The owner stopped it; that is not an error to report.
+                let _ = app.emit("azm://status", json!({ "s": "idle" }));
+                return Ok(json!({ "stopped": true }));
+            }
+            let msg = if err == brain::SLOW {
+                format!(
+                    "«{model}» ما أرسل أول حرف خلال {} ثوانٍ{}",
+                    brain::FIRST_TOKEN_WAIT.as_secs(),
+                    if retried {
+                        "، والموديل السريع أيضًا سكت — إنترنت أو مفتاح؟".to_string()
+                    } else {
+                        match brain::fast_model(&cfg.base_url) {
+                            Some(_) => " — بدّله من الإعدادات لموديل بلا تفكير (non-reasoning).".to_string(),
+                            None => "، ولا يوجد موديل سريع معروف لهذا المزوّد — بدّل المزوّد من الإعدادات.".to_string(),
+                        }
+                    },
+                )
+            } else {
+                err
+            };
+            let _ = app.emit("azm://error", json!({ "m": msg }));
+            Err(msg)
         }
     }
 }

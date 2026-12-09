@@ -9,15 +9,15 @@
   const input = el('text');
 
   const PRESETS = [
-    { id: 'groq', name: 'Groq — سريع جدًا', baseUrl: 'https://api.groq.com/openai/v1', model: 'llama-3.3-70b-versatile', hint: 'console.groq.com ← API Keys', vision: 'has vision models' },
-    { id: 'google', name: 'Google AI Studio — Gemini', baseUrl: 'https://generativelanguage.googleapis.com/v1beta/openai', model: 'gemini-2.5-flash', hint: 'aistudio.google.com ← Get API key', vision: 'has vision models' },
-    { id: 'deepseek', name: 'DeepSeek', baseUrl: 'https://api.deepseek.com/v1', model: 'deepseek-chat', hint: 'platform.deepseek.com ← API Keys', vision: 'text only' },
-    { id: 'moonshot', name: 'Kimi (Moonshot)', baseUrl: 'https://api.moonshot.ai/v1', model: 'kimi-k2.6', hint: 'platform.moonshot.ai ← API Keys', vision: 'some models see images' },
-    { id: 'xai', name: 'xAI Grok', baseUrl: 'https://api.x.ai/v1', model: 'grok-4', hint: 'console.x.ai ← API Keys', vision: 'has vision models' },
-    { id: 'cerebras', name: 'Cerebras — أسرع استنتاج', baseUrl: 'https://api.cerebras.ai/v1', model: 'llama-3.1-70b', hint: 'cloud.cerebras.ai ← API Keys', vision: 'text only' },
-    { id: 'mistral', name: 'Mistral AI', baseUrl: 'https://api.mistral.ai/v1', model: 'mistral-large-latest', hint: 'console.mistral.ai ← API Keys', vision: 'has vision models' },
-    { id: 'openrouter', name: 'OpenRouter — موديلات كثيرة', baseUrl: 'https://openrouter.ai/api/v1', model: 'google/gemini-2.5-flash', hint: 'openrouter.ai ← Keys', vision: 'depends on model' },
-    { id: 'custom', name: 'مخصص (رابطك)', baseUrl: '', model: '', hint: 'رابطك أنت — ما عدا OpenAI', vision: 'depends' },
+    { id: 'groq', name: 'Groq — سريع جدًا', baseUrl: 'https://api.groq.com/openai/v1', model: 'llama-3.3-70b-versatile', hint: 'console.groq.com ← API Keys', vision: 'has vision models', speed: 'الأَسرع' },
+    { id: 'google', name: 'Google AI Studio — Gemini', baseUrl: 'https://generativelanguage.googleapis.com/v1beta/openai', model: 'gemini-2.5-flash', hint: 'aistudio.google.com ← Get API key', vision: 'has vision models', speed: 'سريع' },
+    { id: 'deepseek', name: 'DeepSeek', baseUrl: 'https://api.deepseek.com/v1', model: 'deepseek-chat', hint: 'platform.deepseek.com ← API Keys', vision: 'text only', speed: 'سريع — و«reasoner» يتأخر' },
+    { id: 'moonshot', name: 'Kimi (Moonshot)', baseUrl: 'https://api.moonshot.ai/v1', model: 'kimi-k2.6', hint: 'platform.moonshot.ai ← API Keys', vision: 'some models see images', speed: 'متوسط' },
+    { id: 'xai', name: 'xAI Grok', baseUrl: 'https://api.x.ai/v1', model: 'grok-4.20-0309-non-reasoning', hint: 'console.x.ai ← API Keys', vision: 'has vision models', speed: 'سريع — والاسم الذي فيه reasoning يتأخر' },
+    { id: 'cerebras', name: 'Cerebras — أسرع استنتاج', baseUrl: 'https://api.cerebras.ai/v1', model: 'llama-3.1-70b', hint: 'cloud.cerebras.ai ← API Keys', vision: 'text only', speed: 'الأَسرع' },
+    { id: 'mistral', name: 'Mistral AI', baseUrl: 'https://api.mistral.ai/v1', model: 'mistral-large-latest', hint: 'console.mistral.ai ← API Keys', vision: 'has vision models', speed: 'متوسط' },
+    { id: 'openrouter', name: 'OpenRouter — موديلات كثيرة', baseUrl: 'https://openrouter.ai/api/v1', model: 'google/gemini-2.5-flash', hint: 'openrouter.ai ← Keys', vision: 'depends on model', speed: 'حسب الموديل' },
+    { id: 'custom', name: 'مخصص (رابطك)', baseUrl: '', model: '', hint: 'رابطك أنت — ما عدا OpenAI', vision: 'depends', speed: '' },
   ];
 
   const PERSONA_TONE = {
@@ -98,6 +98,12 @@
   const isDesktop = () => (state.cfg.platform || (isMobileUA ? 'mobile' : 'desktop')) !== 'mobile';
 
   if (isMobileUA) document.body.dataset.platform = 'mobile';
+
+  // The engine measures the provider in milliseconds; the owner reads seconds.
+  function secs(ms) {
+    if (!ms || ms < 1) return '—';
+    return (ms / 1000).toFixed(1) + ' ث';
+  }
 
   function line(kind, text) {
     const node = document.createElement('div');
@@ -611,8 +617,9 @@
       el('model').value = hit.model;
       const fine = el('presetVision');
       fine.dataset.vision = hit.vision;
-      fine.title = 'رؤية الصور: ' + hit.vision;
-      fine.textContent = 'رؤية الصور عند هذا المزوّد: ' + hit.vision + '.';
+      fine.title = 'رؤية الصور: ' + hit.vision + (hit.speed ? ' · السرعة: ' + hit.speed : '');
+      fine.textContent =
+        'رؤية الصور عند هذا المزوّد: ' + hit.vision + (hit.speed ? ' · السرعة: ' + hit.speed : '') + '.';
     });
   }
 
@@ -719,21 +726,32 @@
       evt.listen('azm://answer', ({ payload }) => {
         if (!payload || !payload.t) return;
         const where = state.image ? 'صورة + ' : state.screen ? 'شاشة + ' : '';
+        const meta = document.createElement('span');
+        meta.className = 'meta';
+        meta.textContent =
+          where +
+          payload.t.length +
+          ' حرف · أول حرف ' +
+          secs(payload.firstMs) +
+          ' · المجموع ' +
+          secs(payload.totalMs) +
+          (payload.retried ? ' · على موديل سريع' : '');
         if (state.stream) {
           state.stream.textContent = payload.t;
           if (payload.blocked) state.stream.classList.add('blocked');
-          const meta = document.createElement('span');
-          meta.className = 'meta';
-          meta.textContent = where + payload.t.length + ' حرف';
           state.stream.appendChild(meta);
           state.stream = null;
         } else {
           const node = line('ai', payload.t);
           if (payload.blocked) node.classList.add('blocked');
+          node.appendChild(meta);
         }
         log.scrollTop = log.scrollHeight;
         busy(false);
-        if (payload.speak) setState('speaking');
+        if (!payload.speak) return;
+        // Windows owns its engines; the phone has none in Rust, so the WebView speaks.
+        if (isDesktop()) setState('speaking');
+        else deviceSpeak(payload.t, (state.cfg && state.cfg.persona) || 'rabeen');
       }),
       evt.listen('azm://error', ({ payload }) => {
         const m = 'خطأ: ' + (payload && payload.m ? payload.m : 'غير معروف');
